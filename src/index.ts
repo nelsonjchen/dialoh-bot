@@ -6,6 +6,18 @@ import Replicate from "replicate";
 import { autoQuote } from "@roziscoding/grammy-autoquote";
 import { retry } from 'ts-retry-promise';
 import { DurableObject } from "cloudflare:workers";
+import {
+  model,
+  compactionModel,
+  COMPACT_AT,
+  KEEP_AFTER_COMPACT,
+  getCompactionPrompt,
+  getSystemPrompt,
+  translationResponseFormat,
+  parseTranslationResult,
+  filterTranslations,
+  formatTranslations,
+} from "./translate";
 
 interface WhisperOutput {
   text: string;
@@ -24,11 +36,11 @@ export interface Env {
   OPENAI_API_KEY: string;
   WHITELISTED_USERS: string;
   WHITELISTED_GROUPS: string;
+  // Local testing only: point grammY at a fake Telegram API (see scripts/fake-telegram.mjs).
+  TELEGRAM_API_ROOT?: string;
   CHAT_DO: DurableObjectNamespace<ChatDurableObject>;
   QUEUE: Queue<QueueMessage>;
 }
-
-const model = "gpt-4o";
 
 const replicateWhisperModel = "vaibhavs10/incredibly-fast-whisper:3ab86df6c8f54c11309d4d1f930ac292bad43ace52d10c80d87eb258b3c9f79c"
 
@@ -40,29 +52,16 @@ type MyContext = Context
 
 let botInfo: UserFromGetMe | undefined = undefined;
 
-interface SystemPromptConfig {
-  conversation_languages: string;
+function telegramClientOptions(env: Env) {
+  return env.TELEGRAM_API_ROOT ? { apiRoot: env.TELEGRAM_API_ROOT } : undefined;
 }
-
-function getSystemPrompt(
-  config: SystemPromptConfig = {
-    conversation_languages: "English, Ukranian",
-  }
-): OpenAI.Chat.Completions.ChatCompletionMessageParam {
-  let content = `You are a translator in a conversation with the following languages: [${config.conversation_languages}]. Translate messages from the speakers to the other language(s). Do not interject or participate in the conversation itself. In your message, don't repeat the original text's or the original text's language. Return the translation(s) without prefixing them with the language name, making it look unclean. Instead of prefixing the the translations, separate the translations of the message by a markdown horizontal rule since users can recognize the language. Of course, separation only applies if there are multiple translations.`;
-  return {
-    role: "system",
-    content,
-  };
-}
-
 
 export default {
   async fetch(request: Request, env: Env) {
     try {
 
 
-      const bot = new Bot<MyContext>(env.BOT_TOKEN, { botInfo });
+      const bot = new Bot<MyContext>(env.BOT_TOKEN, { botInfo, client: telegramClientOptions(env) });
       bot.use(autoQuote());
 
       if (botInfo === undefined) {
@@ -146,7 +145,7 @@ export default {
     })
 
     // Create bot
-    const bot = new Bot<MyContext>(env.BOT_TOKEN, { botInfo });
+    const bot = new Bot<MyContext>(env.BOT_TOKEN, { botInfo, client: telegramClientOptions(env) });
 
     // Initialize the bot
     if (botInfo === undefined) {
@@ -188,49 +187,104 @@ export default {
         fullName = `${firstName}_${ctx.message.from.last_name}`;
       }
 
-      // Strip all all non-ASCII characters from fullName
-      fullName = fullName.replace(/[^\x00-\x7F]/g, "");
+      // OpenAI requires `name` to match ^[^\s<|\\/>]+$ and be <= 64 long. Unicode is fine, so
+      // Cyrillic/Japanese names are kept (stripping them made those speakers indistinguishable).
+      fullName = Array.from(fullName.replace(/[\s<|\\/>]+/g, "_")).slice(0, 32).join(""); // 32 code points stays <= 64 UTF-16 units even for emoji
 
       const doId = env.CHAT_DO.idFromName(ctx.chat.id.toString());
       const doInstance = env.CHAT_DO.get(doId);
-      const messages = await doInstance.pushMessage(
-        { role: "user", content: `${message}`, name: fullName }
-      );
+      const userMessage: ChatMessageParam = { role: "user", content: message, name: fullName || undefined };
+      const { languages, summary, history } = await doInstance.getTranslationContext();
+      const cacheKey = `dialoh-${ctx.chat.id}`;
+      const messages: ChatMessageParam[] = [
+        { role: "system", content: getSystemPrompt(languages, summary) },
+        ...history,
+        userMessage,
+      ];
 
-
-      const completion = await retry(async () => {
+      // Retries cover both API errors and unparseable output.
+      const result = await retry(async () => {
         const completion = await openai.chat.completions.create({
           model,
           messages,
-          temperature: 0,
-
+          reasoning_effort: "low",
+          response_format: translationResponseFormat,
+          prompt_cache_key: cacheKey,
+        } as any) as OpenAI.Chat.Completions.ChatCompletion;
+        const content = completion.choices?.[0]?.message?.content;
+        if (!content) {
+          throw new Error("No content in completion");
+        }
+        const parsed = parseTranslationResult(content);
+        console.log("Translation usage", {
+          prompt: completion.usage?.prompt_tokens,
+          cached: (completion.usage as any)?.prompt_tokens_details?.cached_tokens,
+          completion: completion.usage?.completion_tokens,
         });
-        // If no completion.choices, retry
-        if (!completion.choices) {
-          throw new Error("No completion.choices");
-        }
-        return completion;
+        return parsed;
       }, { retries: 3 });
-      const responded = completion.choices[0].message;
-      if (responded.content) {
-        try {
-          await ctx.reply(
-            responded.content,
-            {
-              reply_parameters: {
-                message_id: ctx.message.message_id,
-              },
-            },
-          );
-        } catch (e) {
-          console.error("Error sending message: ", e);
-        }
 
-        await doInstance.pushMessage(responded);
-        responded.content = `${responded.content}`;
-      } else {
-        console.error("No content in bot response!");
+      const translations = filterTranslations(message, result);
+      if (translations.length !== result.translations.length) {
+        console.warn("Dropped echoed/duplicate translations", { result });
       }
+
+      // Store the cleaned result, so a bad output never becomes an example for the next request.
+      const historyLength = await doInstance.pushMessages([
+        userMessage,
+        {
+          role: "assistant",
+          content: JSON.stringify({ source_language: result.source_language, translations }),
+        },
+      ]);
+
+      if (translations.length === 0) {
+        console.log("Nothing to translate", { result });
+        return;
+      }
+      try {
+        await ctx.reply(formatTranslations(translations), {
+          reply_parameters: {
+            message_id: ctx.message.message_id,
+          },
+        });
+      } catch (e) {
+        console.error("Error sending message: ", e);
+      }
+
+      if (historyLength >= COMPACT_AT) {
+        try {
+          await compactHistory(doInstance);
+        } catch (e) {
+          // Not fatal: history stays as is and compaction is retried on the next message.
+          console.error("Error compacting history: ", e);
+        }
+      }
+    }
+
+    const compactHistory = async (doInstance: DurableObjectStub<ChatDurableObject>) => {
+      const { summary, history } = await doInstance.getTranslationContext();
+      const toCompact = history.slice(0, history.length - KEEP_AFTER_COMPACT);
+      if (toCompact.length === 0) {
+        return;
+      }
+      const transcript = toCompact
+        .map((m) => `${m.role === "user" ? (m.name || "user") : "translator"}: ${m.content}`)
+        .join("\n");
+      const completion = await openai.chat.completions.create({
+        model: compactionModel,
+        reasoning_effort: "low",
+        messages: [
+          { role: "system", content: getCompactionPrompt(summary) },
+          { role: "user", content: transcript },
+        ],
+      } as any) as OpenAI.Chat.Completions.ChatCompletion;
+      const newSummary = completion.choices?.[0]?.message?.content?.trim();
+      if (!newSummary) {
+        throw new Error("Empty compaction summary");
+      }
+      await doInstance.applyCompaction(newSummary, toCompact.length);
+      console.log("Compacted history", { removed: toCompact.length, summary: newSummary });
     }
 
     const textFilter = matchFilter("message:text");
@@ -319,7 +373,7 @@ export default {
             from: context.message.from,
             chat: context.chat,
           });
-          return;
+          continue;
         }
       }
       if (textFilter(context)) {
@@ -333,66 +387,65 @@ export default {
   },
 }
 
-// Handles configuration and state of the Telegram chat
+// Handles configuration and state of the Telegram chat.
+// History holds only user/assistant turns; the system prompt is built fresh per request,
+// so prompt or language changes apply immediately.
+const HISTORY_KEY = "history_v2";
+const SUMMARY_KEY = "summary_v2";
+const LEGACY_HISTORY_KEY = "messages";
+// Hard cap in case compaction keeps failing.
+const MAX_HISTORY = COMPACT_AT * 2;
+
 export class ChatDurableObject extends DurableObject<Env> {
   async clearHistory(): Promise<number> {
-    // Get the last history's length
-    const lastMessages = await this.ctx.storage.get<ChatMessageParam[]>("messages");
-    if (!lastMessages) {
-      return 0;
-    }
-    await this.ctx.storage.put("messages", [
-      getSystemPrompt({
-        conversation_languages: await this.getConversationLanguages()
-      })
-    ]);
-    return lastMessages.length - 1;
+    const history = await this.getHistory();
+    await this.ctx.storage.delete([HISTORY_KEY, SUMMARY_KEY, LEGACY_HISTORY_KEY]);
+    return history.length;
   }
 
-  async getMessages(): Promise<ChatMessageParam[]> {
-    let messages = await this.ctx.storage.get<ChatMessageParam[]>("messages") || [
-      getSystemPrompt({
-        conversation_languages: await this.getConversationLanguages()
-      })
-    ];
-    console.log("Messages Retrieved: ", messages)
-    return messages;
+  async getHistory(): Promise<ChatMessageParam[]> {
+    return (await this.ctx.storage.get<ChatMessageParam[]>(HISTORY_KEY)) || [];
   }
 
-  async pushMessage(message: ChatMessageParam): Promise<ChatMessageParam[]> {
-    const keepLength = 20;
-    let messages = await this.getMessages();
-    messages.push(message);
-    // If there's more than the limit messages, keep the last limit.
-    // Don't remove the system message!
-    if (messages.length > keepLength) {
-      messages = [
-        getSystemPrompt({
-          conversation_languages: await this.getConversationLanguages()
-        }),
-        ...messages.slice(-keepLength)
-      ];
-    }
-    await this.ctx.storage.put("messages", messages);
-    console.log("Messages Updated: ", messages)
-    return messages;
+  async getTranslationContext(): Promise<{ languages: string; summary?: string; history: ChatMessageParam[] }> {
+    return {
+      languages: await this.getConversationLanguages(),
+      summary: await this.ctx.storage.get<string>(SUMMARY_KEY),
+      history: await this.getHistory(),
+    };
+  }
+
+  // Returns the new history length so the caller can decide whether to compact.
+  async pushMessages(newMessages: ChatMessageParam[]): Promise<number> {
+    const history = [...(await this.getHistory()), ...newMessages].slice(-MAX_HISTORY);
+    await this.ctx.storage.put(HISTORY_KEY, history);
+    // Old free-text history contains echoed translations; drop it rather than reuse it.
+    await this.ctx.storage.delete(LEGACY_HISTORY_KEY);
+    return history.length;
+  }
+
+  // Replaces the oldest `removedCount` entries with `summary`. Counting from the front keeps
+  // messages that arrived while the summary was being generated.
+  async applyCompaction(summary: string, removedCount: number): Promise<void> {
+    const history = await this.getHistory();
+    await this.ctx.storage.put(HISTORY_KEY, history.slice(removedCount));
+    await this.ctx.storage.put(SUMMARY_KEY, summary);
   }
 
   async getConversationLanguages(): Promise<string> {
-    const clang = await this.ctx.storage.get<string>("conversation_languages")
-    // If there's no conversation languages, check if the previous schema languages are still there
-    if (!clang) {
-      this.clearHistory();
-      const fromLanguage = await this.getFromLanguage();
-      const toLanguage = await this.getToLanguage();
-      return `${fromLanguage}, ${toLanguage}`;
+    const clang = await this.ctx.storage.get<string>("conversation_languages");
+    if (clang) {
+      return clang;
     }
-    return clang;
+    // Fall back to the previous from/to schema.
+    const fromLanguage = await this.getFromLanguage();
+    const toLanguage = await this.getToLanguage();
+    return `${fromLanguage}, ${toLanguage}`;
   }
 
   async setConversationLanguages(languages: string): Promise<void> {
     await this.ctx.storage.put("conversation_languages", languages);
-    this.clearHistory();
+    await this.clearHistory();
   }
 
   async getToLanguage(): Promise<string> {
