@@ -26,12 +26,13 @@ const base = process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
 let failures = 0;
 let totals = { prompt: 0, cached: 0, completion: 0 };
 
+const started = Date.now();
 for (const c of cases) {
   const res = await fetch(`${base}/chat/completions`, {
     method: "POST",
     headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, "Content-Type": "application/json" },
     body: JSON.stringify({
-      model,
+      model: process.env.MODEL || model,
       reasoning_effort: "low",
       response_format: translationResponseFormat,
       prompt_cache_key: "dialoh-eval",
@@ -55,5 +56,5 @@ for (const c of cases) {
   console.log(`${ok ? "PASS" : "FAIL"} [${c.languages}] src=${raw.source_language} -> ${langs.join(", ")}${echoed ? " (model echoed; filtered)" : ""}`);
   for (const t of kept) console.log(`    ${t.language}: ${t.text.replace(/\n/g, " ")}`);
 }
-console.log("usage", totals);
+console.log("model", process.env.MODEL || model, "usage", totals, "avg_ms", Math.round((Date.now() - started) / cases.length));
 process.exit(failures ? 1 : 0);

@@ -1,7 +1,8 @@
 // Pure translation helpers: prompt, output schema, and post-processing.
 // Kept free of Workers/Telegram imports so they can be unit tested directly.
 
-export const model = "gpt-6.2-sol";
+// gpt-6.1-terra: same quality as gpt-6.2-sol on scripts/eval.mjs at half the price and faster.
+export const model = "gpt-6.1-terra";
 // OpenAI speech-to-text for Telegram voice notes (OGG/Opus), $0.0045/min.
 export const transcriptionModel = "gpt-transcribe";
 
