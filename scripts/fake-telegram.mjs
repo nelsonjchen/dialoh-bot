@@ -1,7 +1,10 @@
 // Minimal fake Telegram Bot API for local end-to-end testing.
 // Run it, then start `wrangler dev` with TELEGRAM_API_ROOT=http://localhost:8788 and POST
 // updates to the worker (scripts/send-update.mjs). Replies are printed here, not sent.
+// Voice: getFile returns the file_id as the path, and /file/bot<token>/<path> serves that
+// local file, so `send-update.mjs --voice ./clip.ogg` works end to end.
 import http from "node:http";
+import fs from "node:fs";
 
 const port = Number(process.env.FAKE_TG_PORT || 8788);
 let nextId = 1000;
@@ -11,6 +14,13 @@ http
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
+      const fileMatch = req.url.match(/^\/file\/bot[^/]+\/(.+)$/);
+      if (fileMatch) {
+        const path = decodeURIComponent(fileMatch[1]);
+        console.log(`(serving voice file ${path})`);
+        res.setHeader("Content-Type", "audio/ogg");
+        return fs.createReadStream(path).on("error", () => { res.statusCode = 404; res.end(); }).pipe(res);
+      }
       const method = req.url.split("/").pop();
       const params = body ? JSON.parse(body) : {};
       let result = true;
@@ -19,6 +29,8 @@ http
       } else if (method === "sendMessage") {
         console.log(`\n>>> sendMessage to ${params.chat_id} (reply to ${params.reply_parameters?.message_id}):\n${params.text}\n`);
         result = { message_id: nextId++, date: Math.floor(Date.now() / 1000), chat: { id: params.chat_id, type: "group" }, text: params.text };
+      } else if (method === "getFile") {
+        result = { file_id: params.file_id, file_unique_id: "u", file_path: encodeURIComponent(params.file_id) };
       } else if (method !== "sendChatAction") {
         console.log(`(unhandled ${method})`, params);
       }

@@ -1,14 +1,15 @@
 import { D1Database } from '@cloudflare/workers-types'
-import OpenAI from 'openai';
+import OpenAI, { toFile } from 'openai';
 import { Bot, Context, Filter, matchFilter, webhookCallback } from "grammy";
 type UserFromGetMe = Bot["botInfo"];
-import Replicate from "replicate";
 import { autoQuote } from "@roziscoding/grammy-autoquote";
 import { retry } from 'ts-retry-promise';
 import { DurableObject } from "cloudflare:workers";
 import {
   model,
   compactionModel,
+  transcriptionModel,
+  getTranscriptionPrompt,
   COMPACT_AT,
   KEEP_AFTER_COMPACT,
   getCompactionPrompt,
@@ -19,18 +20,12 @@ import {
   formatTranslations,
 } from "./translate";
 
-interface WhisperOutput {
-  text: string;
-}
-
-
 interface QueueMessage {
   context: MyContext;
 }
 
 export interface Env {
   BOT_TOKEN: string;
-  REPLICATE_API_TOKEN: string;
   DB: D1Database;
   OPENAI_BASE_URL: string;
   OPENAI_API_KEY: string;
@@ -41,8 +36,6 @@ export interface Env {
   CHAT_DO: DurableObjectNamespace<ChatDurableObject>;
   QUEUE: Queue<QueueMessage>;
 }
-
-const replicateWhisperModel = "vaibhavs10/incredibly-fast-whisper:3ab86df6c8f54c11309d4d1f930ac292bad43ace52d10c80d87eb258b3c9f79c"
 
 type ChatMessageParam = OpenAI.Chat.Completions.ChatCompletionMessageParam;
 
@@ -129,14 +122,6 @@ export default {
 
     const whitelisted_users = env.WHITELISTED_USERS.split(",");
     const whitelisted_groups = env.WHITELISTED_GROUPS.split(",");
-
-    const replicate = new Replicate(
-      {
-        auth: env.REPLICATE_API_TOKEN,
-        // replicate 1.x wraps file outputs in FileOutput; keep plain JSON like 0.x.
-        useFileOutput: false,
-      }
-    );
 
     const openai = new OpenAI({
       baseURL: env.OPENAI_BASE_URL,
@@ -318,30 +303,32 @@ export default {
       });
       // Send a typing action
       await ctx.replyWithChatAction("typing");
-      // Get fileID from the voice message
-      const fileId = ctx.msg.voice.file_id;
-      // Get the file URL
-      const fileUrl = await ctx.api.getFile(fileId);
-      // Get the URL of the file
-      const file_path = fileUrl.file_path;
-      if (!file_path) {
+      const file = await ctx.api.getFile(ctx.msg.voice.file_id);
+      if (!file.file_path) {
         throw new Error("No file path found");
       }
-      // https://api.telegram.org/file/bot<token>/<file_path>
-      const fullUrl = `https://api.telegram.org/file/bot${env.BOT_TOKEN}/${file_path}`;
-      if (file_path) {
-        console.log(fullUrl);
+      // Don't log this URL: it contains the bot token.
+      const fileUrl = `${env.TELEGRAM_API_ROOT || "https://api.telegram.org"}/file/bot${env.BOT_TOKEN}/${file.file_path}`;
+      const audioRes = await fetch(fileUrl);
+      if (!audioRes.ok) {
+        throw new Error(`Voice download failed: ${audioRes.status}`);
       }
-      const replicateInput = {
-        audio: fullUrl,
-        batch_size: 64
-      };
+      const audio = await audioRes.arrayBuffer();
 
-      const output = await retry(() => replicate.run(replicateWhisperModel, {
-        input: replicateInput
-      }), {retries: 3}) as WhisperOutput;
+      // Hint the transcriber with the chat's languages and context summary.
+      const doInstance = env.CHAT_DO.get(env.CHAT_DO.idFromName(ctx.chat.id.toString()));
+      const { languages, summary } = await doInstance.getTranslationContext();
+      const transcription = await retry(async () => openai.audio.transcriptions.create({
+        model: transcriptionModel,
+        file: await toFile(audio, "voice.ogg", { type: "audio/ogg" }),
+        prompt: getTranscriptionPrompt(languages, summary),
+      }), { retries: 3 });
 
-      const messageText = output.text;
+      const messageText = transcription.text.trim();
+      if (!messageText) {
+        console.log("Empty transcription");
+        return;
+      }
       console.log("Transcribed text: ", messageText);
       // Reply with transcription, prefixed with 🎙️
       await ctx.reply(

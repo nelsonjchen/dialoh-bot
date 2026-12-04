@@ -2,6 +2,17 @@
 // Kept free of Workers/Telegram imports so they can be unit tested directly.
 
 export const model = "gpt-6.2-sol";
+// OpenAI speech-to-text for Telegram voice notes (OGG/Opus), $0.0045/min.
+export const transcriptionModel = "gpt-transcribe";
+
+// Short context hint for transcription: expected languages and conversation topic.
+export function getTranscriptionPrompt(conversationLanguages: string, summary?: string): string {
+  return [
+    `Voice message in a group chat. Likely languages: ${conversationLanguages}.`,
+    summary ? `Conversation context: ${summary}` : ``,
+  ].filter(Boolean).join(" ");
+}
+
 // Cheap model used only to compact old history into a short context summary.
 export const compactionModel = "gpt-6-luna";
 

@@ -24,8 +24,7 @@ Requires a Workers Paid plan to run on Cloudflare Workers. Once it's there thoug
 Requires an OpenRouter OpenAI API compatible API base URL and API key to be set in the environment variables.
 Uses whatever the best model is currently available.
 
-Requires a Replicate.com key for voice transcription using Whisper 3.
-This allows transcription of voice messages to text in any supported Whisper 3 language.
+Voice messages are transcribed with OpenAI `gpt-transcribe` (same API key), posted as a 🎙️ reply, then translated.
 
 ## Local testing
 
@@ -37,5 +36,6 @@ No Telegram needed:
   1. `node scripts/fake-telegram.mjs`
   2. `npx wrangler dev --var TELEGRAM_API_ROOT:http://localhost:8788`
   3. `node scripts/send-update.mjs "/setLanguages Japanese, Italian, English"` then `node scripts/send-update.mjs "こんにちは"`
+  4. Voice: `node scripts/send-update.mjs --voice ./clip.ogg` (e.g. `say -v Kyoko -o clip.aiff "こんにちは" && ffmpeg -i clip.aiff -c:a libopus clip.ogg`)
 
 The worker logs `Translation usage` (prompt / cached / completion tokens) per request and `Compacted history` when old history is folded into a summary.
