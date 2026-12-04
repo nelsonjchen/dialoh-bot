@@ -2,16 +2,16 @@
   "name": "dialoh_bot",
   "version": "0.0.0",
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20240502.0",
-    "@grammyjs/storage-cloudflare": "^2.4.2",
-    "@roziscoding/grammy-autoquote": "^2.0.6",
-    "grammy": "^1.22.4",
-    "openai": "^4.44.0",
-    "replicate": "^0.29.4",
-    "ts-retry-promise": "^0.8.0",
-    "typescript": "^5.4.5",
-    "vitest": "^1.6.0",
-    "wrangler": "^3.88.0"
+    "@cloudflare/workers-types": "^5.20261202.1",
+    "@grammyjs/storage-cloudflare": "^2.6.0",
+    "@roziscoding/grammy-autoquote": "^2.0.9",
+    "grammy": "^1.48.0",
+    "openai": "^7.69.0",
+    "replicate": "^1.4.0",
+    "ts-retry-promise": "^0.8.1",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.171.0"
   },
   "private": true,
   "scripts": {

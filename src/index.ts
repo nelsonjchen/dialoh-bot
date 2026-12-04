@@ -1,7 +1,7 @@
 import { D1Database } from '@cloudflare/workers-types'
 import OpenAI from 'openai';
 import { Bot, Context, Filter, matchFilter, webhookCallback } from "grammy";
-import { UserFromGetMe } from "grammy/types";
+type UserFromGetMe = Bot["botInfo"];
 import Replicate from "replicate";
 import { autoQuote } from "@roziscoding/grammy-autoquote";
 import { retry } from 'ts-retry-promise';
@@ -133,6 +133,8 @@ export default {
     const replicate = new Replicate(
       {
         auth: env.REPLICATE_API_TOKEN,
+        // replicate 1.x wraps file outputs in FileOutput; keep plain JSON like 0.x.
+        useFileOutput: false,
       }
     );
 
@@ -210,7 +212,7 @@ export default {
           reasoning_effort: "low",
           response_format: translationResponseFormat,
           prompt_cache_key: cacheKey,
-        } as any) as OpenAI.Chat.Completions.ChatCompletion;
+        });
         const content = completion.choices?.[0]?.message?.content;
         if (!content) {
           throw new Error("No content in completion");
@@ -218,7 +220,7 @@ export default {
         const parsed = parseTranslationResult(content);
         console.log("Translation usage", {
           prompt: completion.usage?.prompt_tokens,
-          cached: (completion.usage as any)?.prompt_tokens_details?.cached_tokens,
+          cached: completion.usage?.prompt_tokens_details?.cached_tokens,
           completion: completion.usage?.completion_tokens,
         });
         return parsed;
@@ -278,7 +280,7 @@ export default {
           { role: "system", content: getCompactionPrompt(summary) },
           { role: "user", content: transcript },
         ],
-      } as any) as OpenAI.Chat.Completions.ChatCompletion;
+      });
       const newSummary = completion.choices?.[0]?.message?.content?.trim();
       if (!newSummary) {
         throw new Error("Empty compaction summary");
