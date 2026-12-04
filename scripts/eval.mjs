@@ -33,7 +33,8 @@ for (const c of cases) {
     headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       model: process.env.MODEL || model,
-      reasoning_effort: "low",
+      // Older non-reasoning models (gpt-4o, gpt-4.1) reject reasoning_effort.
+      ...(/^gpt-4/.test(process.env.MODEL || model) ? {} : { reasoning_effort: process.env.EFFORT || "low" }),
       response_format: translationResponseFormat,
       prompt_cache_key: "dialoh-eval",
       messages: [
