@@ -26,6 +26,12 @@ http
       let result = true;
       if (method === "getMe") {
         result = { id: 1, is_bot: true, first_name: "DialohBot", username: "dialoh_test_bot", can_join_groups: true, can_read_all_group_messages: true, supports_inline_queries: false };
+      } else if (method === "sendMessage" && [...(params.text || "")].length > 4096) {
+        // Mirror Telegram's real limit so oversized replies fail locally too.
+        console.log(`\n!!! sendMessage REJECTED: ${[...params.text].length} chars > 4096\n`);
+        res.statusCode = 400;
+        res.setHeader("Content-Type", "application/json");
+        return res.end(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: message is too long" }));
       } else if (method === "sendMessage") {
         console.log(`\n>>> sendMessage to ${params.chat_id} (reply to ${params.reply_parameters?.message_id}):\n${params.text}\n`);
         result = { message_id: nextId++, date: Math.floor(Date.now() / 1000), chat: { id: params.chat_id, type: "group" }, text: params.text };

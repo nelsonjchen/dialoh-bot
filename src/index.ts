@@ -17,7 +17,8 @@ import {
   translationResponseFormat,
   parseTranslationResult,
   filterTranslations,
-  formatTranslations,
+  splitText,
+  toTelegramMessages,
 } from "./translate";
 
 interface QueueMessage {
@@ -152,6 +153,17 @@ export default {
       }
     };
 
+    // Sends each chunk as a reply to the original message, in order.
+    const replyInChunks = async (ctx: Filter<MyContext, "message">, chunks: string[]) => {
+      for (const chunk of chunks) {
+        await ctx.reply(chunk, {
+          reply_parameters: {
+            message_id: ctx.message.message_id,
+          },
+        });
+      }
+    };
+
     const handleChat = async (ctx: Filter<MyContext, "message">, transcribedText: string | undefined) => {
       let message: string;
       if (transcribedText) {
@@ -230,11 +242,7 @@ export default {
         return;
       }
       try {
-        await ctx.reply(formatTranslations(translations), {
-          reply_parameters: {
-            message_id: ctx.message.message_id,
-          },
-        });
+        await replyInChunks(ctx, toTelegramMessages(translations));
       } catch (e) {
         console.error("Error sending message: ", e);
       }
@@ -331,14 +339,7 @@ export default {
       }
       console.log("Transcribed text: ", messageText);
       // Reply with transcription, prefixed with 🎙️
-      await ctx.reply(
-        `🎙️: ${messageText}`,
-        {
-          reply_parameters: {
-            message_id: ctx.message.message_id,
-          },
-        },
-      );
+      await replyInChunks(ctx, splitText(`🎙️: ${messageText}`));
       await handleSendLongChat(ctx, messageText);
     }
 
