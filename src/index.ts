@@ -60,6 +60,12 @@ function chatStub(env: Env, chatId: number) {
   return env.CHAT_DO.get(env.CHAT_DO.idFromName(chatId.toString()));
 }
 
+// One extra ChatDurableObject instance, never a real chat, that keeps the list of groups
+// blessed with /allowGroup. Each group's own flag stays the source of truth for access.
+function registryStub(env: Env) {
+  return env.CHAT_DO.get(env.CHAT_DO.idFromName(REGISTRY_NAME));
+}
+
 // A message is handled if its sender is trusted, or its group is on the static list or
 // was blessed by an admin with /allowGroup.
 async function isAllowed(env: Env, ctx: Context): Promise<boolean> {
@@ -112,9 +118,38 @@ export default {
         }
         const allow = ctx.message?.text?.startsWith("/allowGroup") ?? false;
         await chatStub(env, ctx.chat.id).setGroupAllowed(allow);
+        const registry = registryStub(env);
+        if (allow) {
+          await registry.recordAllowedGroup(ctx.chat.id.toString(), {
+            title: "title" in ctx.chat ? ctx.chat.title : undefined,
+            allowedBy: ctx.from?.id ?? 0,
+            allowedAt: new Date().toISOString(),
+          });
+        } else {
+          await registry.removeAllowedGroup(ctx.chat.id.toString());
+        }
         await ctx.reply(allow
           ? "This group is now allowed. I'll translate everyone's messages here."
           : "This group is no longer allowed. I'll only translate whitelisted users here.");
+      });
+
+      bot.command("listGroups", async (ctx) => {
+        if (!isAdmin(env, ctx.from?.id)) {
+          await ctx.reply("Only bot admins can do that.");
+          return;
+        }
+        const allowed = await registryStub(env).getAllowedGroups();
+        const lines = Object.entries(allowed).map(([id, g]) =>
+          `• ${g.title ?? "(no title)"} (${id}), allowed ${g.allowedAt.slice(0, 10)} by ${g.allowedBy}`);
+        const configured = idList(env.WHITELISTED_GROUPS);
+        const text = [
+          `Allowed with /allowGroup (${lines.length}):`,
+          ...(lines.length ? lines : ["• none"]),
+          "",
+          `Configured in WHITELISTED_GROUPS (${configured.length}):`,
+          ...(configured.length ? configured.map((id) => `• ${id}`) : ["• none"]),
+        ].join("\n");
+        for (const chunk of splitText(text)) await ctx.reply(chunk);
       });
 
       // Everything below is only for trusted users and allowed groups.
@@ -421,6 +456,14 @@ const HISTORY_KEY = "history_v2";
 const SUMMARY_KEY = "summary_v2";
 const LEGACY_HISTORY_KEY = "messages";
 const ALLOWED_KEY = "group_allowed";
+const REGISTRY_NAME = "__allowed_groups_registry__";
+const REGISTRY_KEY = "allowed_groups";
+
+interface AllowedGroup {
+  title?: string;
+  allowedBy: number;
+  allowedAt: string;
+}
 // Hard cap in case compaction keeps failing.
 const MAX_HISTORY = COMPACT_AT * 2;
 
@@ -494,6 +537,23 @@ export class ChatDurableObject extends DurableObject<Env> {
     } else {
       await this.ctx.storage.delete(ALLOWED_KEY);
     }
+  }
+
+  // Registry instance only (see registryStub).
+  async getAllowedGroups(): Promise<Record<string, AllowedGroup>> {
+    return (await this.ctx.storage.get<Record<string, AllowedGroup>>(REGISTRY_KEY)) || {};
+  }
+
+  async recordAllowedGroup(chatId: string, group: AllowedGroup): Promise<void> {
+    const groups = await this.getAllowedGroups();
+    groups[chatId] = group;
+    await this.ctx.storage.put(REGISTRY_KEY, groups);
+  }
+
+  async removeAllowedGroup(chatId: string): Promise<void> {
+    const groups = await this.getAllowedGroups();
+    delete groups[chatId];
+    await this.ctx.storage.put(REGISTRY_KEY, groups);
   }
 
   // Wipes history and settings but keeps the group's admin-granted access.

@@ -18,6 +18,7 @@ Commands:
 * `/clearHistory` - Reset the conversation history in the bot. Sometimes the bot gets stuck or goes wild and needs a reset.
 * `/whoami` - Shows your Telegram user ID and the chat ID (open to everyone, for whitelisting).
 * `/allowGroup` / `/disallowGroup` - Admins only (`ADMIN_USERS` in `wrangler.toml`): run inside a group to turn translation on or off for everyone in it, no redeploy needed. The flag survives `/forceReset`.
+* `/listGroups` - Admins only: lists groups allowed with `/allowGroup` (title, who, when) plus the ones in `WHITELISTED_GROUPS`.
 
 Only whitelisted users (`WHITELISTED_USERS`), admins, and allowed groups (`WHITELISTED_GROUPS` or blessed with `/allowGroup`) get translations or can use the commands above.
 
