@@ -1,12 +1,12 @@
 // POST a fake Telegram text-message update to the local worker.
 // Usage: node scripts/send-update.mjs "<text>" [chatId] [userId]
 //        node scripts/send-update.mjs --voice <path-to-ogg> [chatId] [userId]
-// userId (or chatId for groups) must be whitelisted in WHITELISTED_USERS / WHITELISTED_GROUPS.
+// userId must be whitelisted/admin, or chatId an allowed group. Default user is the admin.
 import path from "node:path";
 
 const args = process.argv.slice(2);
 const voicePath = args[0] === "--voice" ? path.resolve(args.splice(0, 2)[1]) : undefined;
-const [text = "", chatId = "-4221464926", userId = "1981626205"] = args;
+const [text = "", chatId = "-4221464926", userId = "1372260897"] = args;
 const workerUrl = process.env.WORKER_URL || "http://localhost:8787";
 const id = Math.floor(Math.random() * 1e9);
 

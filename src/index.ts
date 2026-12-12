@@ -32,6 +32,8 @@ export interface Env {
   OPENAI_API_KEY: string;
   WHITELISTED_USERS: string;
   WHITELISTED_GROUPS: string;
+  // Users who can bless a group with /allowGroup. Comma-separated Telegram user IDs.
+  ADMIN_USERS: string;
   // Local testing only: point grammY at a fake Telegram API (see scripts/fake-telegram.mjs).
   TELEGRAM_API_ROOT?: string;
   CHAT_DO: DurableObjectNamespace<ChatDurableObject>;
@@ -45,6 +47,32 @@ type ChatMessageParam = OpenAI.Chat.Completions.ChatCompletionMessageParam;
 type MyContext = Context
 
 let botInfo: UserFromGetMe | undefined = undefined;
+
+function idList(value: string | undefined): string[] {
+  return (value || "").split(",").map((id) => id.trim()).filter(Boolean);
+}
+
+function isAdmin(env: Env, userId: number | undefined): boolean {
+  return userId !== undefined && idList(env.ADMIN_USERS).includes(userId.toString());
+}
+
+function chatStub(env: Env, chatId: number) {
+  return env.CHAT_DO.get(env.CHAT_DO.idFromName(chatId.toString()));
+}
+
+// A message is handled if its sender is trusted, or its group is on the static list or
+// was blessed by an admin with /allowGroup.
+async function isAllowed(env: Env, ctx: Context): Promise<boolean> {
+  const userId = ctx.from?.id;
+  const chat = ctx.chat;
+  if (!chat) return false;
+  if (userId !== undefined && (isAdmin(env, userId) || idList(env.WHITELISTED_USERS).includes(userId.toString()))) {
+    return true;
+  }
+  if (chat.type === "private") return false;
+  if (idList(env.WHITELISTED_GROUPS).includes(chat.id.toString())) return true;
+  return await chatStub(env, chat.id).isGroupAllowed();
+}
 
 function telegramClientOptions(env: Env) {
   return env.TELEGRAM_API_ROOT ? { apiRoot: env.TELEGRAM_API_ROOT } : undefined;
@@ -67,32 +95,50 @@ export default {
         "Hello! I'm here to translate! Default language is \"English, Ukranian\". Use /setLanguages to change that."
       ));
 
+      // Open to everyone so people can find their ID to be whitelisted.
+      bot.command("whoami", (ctx) => ctx.reply(
+        `User ID: ${ctx.from?.id}\nChat ID: ${ctx.chat.id}` +
+        (isAdmin(env, ctx.from?.id) ? "\nYou are a bot admin." : "")
+      ));
+
+      bot.command(["allowGroup", "disallowGroup"], async (ctx) => {
+        if (!isAdmin(env, ctx.from?.id)) {
+          await ctx.reply("Only bot admins can do that.");
+          return;
+        }
+        if (ctx.chat.type === "private") {
+          await ctx.reply("Run this inside the group you want to change.");
+          return;
+        }
+        const allow = ctx.message?.text?.startsWith("/allowGroup") ?? false;
+        await chatStub(env, ctx.chat.id).setGroupAllowed(allow);
+        await ctx.reply(allow
+          ? "This group is now allowed. I'll translate everyone's messages here."
+          : "This group is no longer allowed. I'll only translate whitelisted users here.");
+      });
+
+      // Everything below is only for trusted users and allowed groups.
+      const trusted = bot.filter((ctx) => isAllowed(env, ctx));
+
       // This runs fast enough to not need to be queued
-      bot.command("clearHistory", async (ctx) => {
-        // Asking DO to clear the history for this chat.
-        const doId = env.CHAT_DO.idFromName(ctx.chat.id.toString());
-        // Pass it in the context
-        const oldLength = await env.CHAT_DO.get(doId).clearHistory();
+      trusted.command("clearHistory", async (ctx) => {
+        const oldLength = await chatStub(env, ctx.chat.id).clearHistory();
         await ctx.reply("History cleared! Previous length: " + oldLength);
       });
 
       // This runs fast enough to not need to be queued
-      bot.command("forceReset", async (ctx) => {
-        // Force delete the DO
-        const doId = env.CHAT_DO.idFromName(ctx.chat.id.toString());
-        // Pass it in the context
-        await env.CHAT_DO.get(doId).deleteAll();
+      trusted.command("forceReset", async (ctx) => {
+        await chatStub(env, ctx.chat.id).deleteAll();
         await ctx.reply("Forcing Delete All!");
       });
 
-      bot.command("setLanguages", async (ctx) => {
+      trusted.command("setLanguages", async (ctx) => {
         const languages = ctx.match
         if (!languages) {
           await ctx.reply("Please provide languages separated with a comma!");
           return;
         }
-        const chatDo = await env.CHAT_DO.get(env.CHAT_DO.idFromName(ctx.chat.id.toString()));
-        await chatDo.setConversationLanguages(languages);
+        await chatStub(env, ctx.chat.id).setConversationLanguages(languages);
         await ctx.reply("Languages set to: " + languages);
       });
 
@@ -120,9 +166,6 @@ export default {
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
-
-    const whitelisted_users = env.WHITELISTED_USERS.split(",");
-    const whitelisted_groups = env.WHITELISTED_GROUPS.split(",");
 
     const openai = new OpenAI({
       baseURL: env.OPENAI_BASE_URL,
@@ -353,18 +396,12 @@ export default {
         bot.api,
         contextJson.me,
       );
-      // check if the whitelist user is in the list
-      if (messageFilter(context)) {
-        const isUserWhitelisted = whitelisted_users.includes(context.from.id.toString());
-        const isGroupWhitelisted = context.chat.type !== 'private' ? whitelisted_groups.includes(context.chat.id.toString()) : false;
-
-        if (!isUserWhitelisted && !isGroupWhitelisted) {
-          console.log("User and group not whitelisted, ignoring", {
-            from: context.message.from,
-            chat: context.chat,
-          });
-          continue;
-        }
+      if (messageFilter(context) && !(await isAllowed(env, context))) {
+        console.log("User and group not allowed, ignoring", {
+          from: context.message.from,
+          chat: context.chat,
+        });
+        continue;
       }
       if (textFilter(context)) {
         await handleText(context);
@@ -383,6 +420,7 @@ export default {
 const HISTORY_KEY = "history_v2";
 const SUMMARY_KEY = "summary_v2";
 const LEGACY_HISTORY_KEY = "messages";
+const ALLOWED_KEY = "group_allowed";
 // Hard cap in case compaction keeps failing.
 const MAX_HISTORY = COMPACT_AT * 2;
 
@@ -446,7 +484,22 @@ export class ChatDurableObject extends DurableObject<Env> {
     return await this.ctx.storage.get<string>("from_language") || "English";
   }
 
+  async isGroupAllowed(): Promise<boolean> {
+    return (await this.ctx.storage.get<boolean>(ALLOWED_KEY)) === true;
+  }
+
+  async setGroupAllowed(allowed: boolean): Promise<void> {
+    if (allowed) {
+      await this.ctx.storage.put(ALLOWED_KEY, true);
+    } else {
+      await this.ctx.storage.delete(ALLOWED_KEY);
+    }
+  }
+
+  // Wipes history and settings but keeps the group's admin-granted access.
   async deleteAll(): Promise<void> {
+    const allowed = await this.isGroupAllowed();
     await this.ctx.storage.deleteAll();
+    if (allowed) await this.ctx.storage.put(ALLOWED_KEY, true);
   }
 }
