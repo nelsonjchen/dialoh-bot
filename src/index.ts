@@ -625,11 +625,24 @@ const TRANSLATED_PREFIX = "translated:";
 const MAX_TRANSLATED = 500;
 const PENDING_TIMEOUT_MS = 2 * 60 * 1000;
 
-// Deletion check: every tick, one timer per chat probes all recently translated messages.
+// Deletion check: one timer per chat probes recently translated messages, often at first and
+// then less so. Ticks sit on a fixed clock grid, so all messages in a chat share them.
 const WATCH_KEY = "watching";
 const WATCH_INTERVAL_MS = 10 * 1000;
+const WATCH_OFTEN_FOR_MS = 60 * 1000;
+const WATCH_SLOW_INTERVAL_MS = 30 * 1000; // a multiple of WATCH_INTERVAL_MS
 const WATCH_FOR_MS = 5 * 60 * 1000;
 const WATCH_MAX_PER_TICK = 20; // stays well under Telegram's ~30 requests per second
+
+// The first grid point at least `delay` from now.
+function nextTick(interval: number, delay = 0): number {
+  return (Math.floor((Date.now() + delay) / interval) + 1) * interval;
+}
+
+// `expiresAt` is what the watch list stores; recent messages are checked on every tick.
+function isRecent(expiresAt: number): boolean {
+  return Date.now() < expiresAt - WATCH_FOR_MS + WATCH_OFTEN_FOR_MS;
+}
 
 interface TranslatedMessage {
   messageId: number;
@@ -777,9 +790,10 @@ export class ChatDurableObject extends DurableObject<Env> {
     const watching = (await this.ctx.storage.get<Record<string, number>>(WATCH_KEY)) || {};
     watching[messageId] = Date.now() + WATCH_FOR_MS;
     await this.ctx.storage.put(WATCH_KEY, watching);
-    if ((await this.ctx.storage.getAlarm()) === null) {
-      await this.ctx.storage.setAlarm(Date.now() + WATCH_INTERVAL_MS);
-    }
+    // Also brings a slow timer forward for the new message.
+    const next = nextTick(WATCH_INTERVAL_MS);
+    const alarm = await this.ctx.storage.getAlarm();
+    if (alarm === null || alarm > next) await this.ctx.storage.setAlarm(next);
   }
 
   // Telegram doesn't tell bots about deletions, so ask. Clearing the bot's (nonexistent) reaction
@@ -788,9 +802,12 @@ export class ChatDurableObject extends DurableObject<Env> {
     const watching = (await this.ctx.storage.get<Record<string, number>>(WATCH_KEY)) || {};
     const api = new Api(this.env.BOT_TOKEN, telegramClientOptions(this.env));
     const finished: string[] = [];
-    let delay = WATCH_INTERVAL_MS;
+    let delay = 0;
+    const slowTick = Math.floor(Date.now() / WATCH_INTERVAL_MS) % (WATCH_SLOW_INTERVAL_MS / WATCH_INTERVAL_MS) === 0;
     // Newest first: those are the likeliest to be deleted.
-    const ids = Object.keys(watching).sort((a, b) => watching[b] - watching[a]);
+    const ids = Object.keys(watching)
+      .filter((id) => slowTick || isRecent(watching[id]) || watching[id] <= Date.now())
+      .sort((a, b) => watching[b] - watching[a]);
     await Promise.all(ids.map(async (id, i) => {
       const expired = watching[id] <= Date.now();
       // An expiring message always gets its final check.
@@ -815,15 +832,15 @@ export class ChatDurableObject extends DurableObject<Env> {
       }
       if (expired) finished.push(id);
     }));
-    if (finished.length === 0) {
-      if (ids.length > 0) await this.ctx.storage.setAlarm(Date.now() + delay);
-      return;
-    }
     // Re-read: messages may have been added while the checks were running.
     const current = (await this.ctx.storage.get<Record<string, number>>(WATCH_KEY)) || {};
     for (const id of finished) delete current[id];
-    await this.ctx.storage.put(WATCH_KEY, current);
-    if (Object.keys(current).length > 0) await this.ctx.storage.setAlarm(Date.now() + delay);
+    if (finished.length > 0) await this.ctx.storage.put(WATCH_KEY, current);
+    const left = Object.values(current);
+    if (left.length > 0) {
+      const interval = left.some(isRecent) ? WATCH_INTERVAL_MS : WATCH_SLOW_INTERVAL_MS;
+      await this.ctx.storage.setAlarm(nextTick(interval, delay));
+    }
   }
 
   async exportState(): Promise<ChatState> {

@@ -23,7 +23,7 @@ Commands:
 
 Editing a message updates its translation in place. This works for messages translated since the feature was deployed (roughly the last 500 per chat), but not for voice messages.
 
-Deleting a message within 5 minutes also removes its translation. Telegram doesn't tell bots about deletions, so the bot checks every 10 seconds, with one timer per chat covering all recent messages. (Tested against the fake Telegram only so far.) After that, use `/delete`; bots can only delete their messages for 48 hours.
+Deleting a message within 5 minutes also removes its translation. Telegram doesn't tell bots about deletions, so the bot checks every 10 seconds for the first minute and then every 30, with one timer per chat covering all recent messages. (Tested against the fake Telegram only so far.) After that, use `/delete`; bots can only delete their messages for 48 hours.
 
 When Telegram upgrades a group to a supergroup (for example, when it's made public) its chat ID changes. The bot moves the languages, history and allowed flag to the new ID by itself.
 
