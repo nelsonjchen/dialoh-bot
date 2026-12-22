@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   filterTranslations,
+  findTurn,
   formatTranslations,
   getSystemPrompt,
   parseTranslationResult,
@@ -9,6 +10,26 @@ import {
 } from "./translate";
 
 const jp = "なるほど、ありがとうございます！走行時に確認してみます。";
+
+describe("findTurn", () => {
+  const history = [
+    { role: "user", content: "ok", name: "Rin" },
+    { role: "assistant", content: "va bene" },
+    { role: "user", content: "ok", name: "Nelson" },
+    { role: "assistant", content: "ok" },
+    { role: "user", content: "ok", name: "Rin" },
+  ];
+
+  it("finds the latest matching message from the same person", () => {
+    expect(findTurn(history, "ok", "Rin")).toBe(4);
+    expect(findTurn(history, "ok", "Nelson")).toBe(2);
+  });
+
+  it("ignores translations and unknown messages", () => {
+    expect(findTurn(history, "va bene", undefined)).toBe(-1);
+    expect(findTurn([], "ok", "Rin")).toBe(-1);
+  });
+});
 
 describe("filterTranslations", () => {
   it("drops a translation labelled with the source language", () => {

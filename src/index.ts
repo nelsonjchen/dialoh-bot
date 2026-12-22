@@ -1,6 +1,6 @@
 import { D1Database } from '@cloudflare/workers-types'
 import OpenAI, { toFile } from 'openai';
-import { Bot, Context, Filter, matchFilter, webhookCallback } from "grammy";
+import { Api, Bot, Context, Filter, GrammyError, matchFilter, webhookCallback } from "grammy";
 type UserFromGetMe = Bot["botInfo"];
 import { autoQuote } from "@roziscoding/grammy-autoquote";
 import { retry } from 'ts-retry-promise';
@@ -17,8 +17,10 @@ import {
   translationResponseFormat,
   parseTranslationResult,
   filterTranslations,
+  findTurn,
   splitText,
   toTelegramMessages,
+  type Translation,
 } from "./translate";
 
 interface QueueMessage {
@@ -78,6 +80,47 @@ async function isAllowed(env: Env, ctx: Context): Promise<boolean> {
   if (chat.type === "private") return false;
   if (idList(env.WHITELISTED_GROUPS).includes(chat.id.toString())) return true;
   return await chatStub(env, chat.id).isGroupAllowed();
+}
+
+// Telegram gives a group a new chat ID when it becomes a supergroup (e.g. when made public).
+// Copies the old chat's settings over. Safe to run more than once for the same upgrade.
+async function migrateChat(env: Env, oldId: number, newId: number, title: string | undefined): Promise<void> {
+  const state = await chatStub(env, oldId).exportState();
+  if (idList(env.WHITELISTED_GROUPS).includes(oldId.toString())) state[ALLOWED_KEY] = true;
+  const newChat = chatStub(env, newId);
+  await newChat.importState(oldId, state);
+  await registryStub(env).moveAllowedGroup(oldId.toString(), newId.toString(), await newChat.isGroupAllowed(), title);
+  console.log(`Migrated chat ${oldId} to ${newId}`);
+}
+
+// Telegram's ways of saying a message isn't there (any more).
+function isGone(e: unknown): boolean {
+  return e instanceof GrammyError && e.error_code === 400 &&
+    /message (to \w+ )?not found|MESSAGE_ID_INVALID/i.test(e.description);
+}
+
+// Waits and retries when Telegram says "too many requests", so a busy chat doesn't lose replies.
+async function retryRateLimit<T>(call: () => Promise<T>, attempts = 3): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await call();
+    } catch (e) {
+      const wait = e instanceof GrammyError ? e.parameters.retry_after : undefined;
+      if (wait === undefined || i >= attempts) throw e;
+      console.warn("Rate limited by Telegram, retrying", { seconds: wait });
+      await new Promise((resolve) => setTimeout(resolve, wait * 1000));
+    }
+  }
+}
+
+// For edits and deletes of the bot's own replies: a reply someone already removed, or one whose
+// text didn't change, is not an error.
+async function ignoreGone(call: Promise<unknown>): Promise<void> {
+  try {
+    await call;
+  } catch (e) {
+    if (!isGone(e) && !(e instanceof GrammyError && /message is not modified/i.test(e.description))) throw e;
+  }
 }
 
 function telegramClientOptions(env: Env) {
@@ -152,6 +195,13 @@ export default {
         for (const chunk of splitText(text)) await ctx.reply(chunk);
       });
 
+      // Telegram announces an upgrade in both the old and the new chat; either one is enough.
+      // Not gated on isAllowed: the new chat has no permissions until this has run.
+      bot.on("message:migrate_to_chat_id", (ctx) =>
+        migrateChat(env, ctx.chat.id, ctx.message.migrate_to_chat_id, ctx.chat.title));
+      bot.on("message:migrate_from_chat_id", (ctx) =>
+        migrateChat(env, ctx.message.migrate_from_chat_id, ctx.chat.id, ctx.chat.title));
+
       // Everything below is only for trusted users and allowed groups.
       const trusted = bot.filter((ctx) => isAllowed(env, ctx));
 
@@ -174,7 +224,33 @@ export default {
           return;
         }
         await chatStub(env, ctx.chat.id).setConversationLanguages(languages);
-        await ctx.reply("Languages set to: " + languages);
+        const single = languages.split(",").filter((l) => l.trim()).length < 2;
+        await ctx.reply("Languages set to: " + languages + (single
+          ? "\n\n⚠️ That's only one language, so messages written in it won't be translated. " +
+            "List every language used here, e.g. /setLanguages Japanese, English"
+          : ""));
+      });
+
+      // Bots aren't told about deletions, so this is the manual way to take a translation down.
+      // Works as a reply to either the original message or the bot's translation.
+      trusted.command("delete", async (ctx) => {
+        const target = ctx.message?.reply_to_message;
+        const chat = chatStub(env, ctx.chat.id);
+        const record = target && await chat.findTranslated(target.message_id);
+        if (!record) {
+          await ctx.reply("Reply with /delete to a message I translated, or to my translation.");
+          return;
+        }
+        if (record.authorId !== ctx.from?.id && !isAdmin(env, ctx.from?.id)) {
+          await ctx.reply("Only the author or a bot admin can delete that translation.");
+          return;
+        }
+        if (!(await chat.removeTranslation(record.messageId))) {
+          await ctx.reply("Telegram wouldn't let me delete that. Bots can't delete messages older than 48 hours.");
+          return;
+        }
+        // Tidy up the command too; only works if the bot may delete messages in this group.
+        await ctx.deleteMessage().catch(() => undefined);
       });
 
       // Handle messages in queue
@@ -185,6 +261,10 @@ export default {
         await env.QUEUE.send({ context: ctx });
       });
       bot.on("message:voice", async (ctx) => {
+        await env.QUEUE.send({ context: ctx });
+      });
+
+      bot.on(["edited_message:text", "edited_message:caption"], async (ctx) => {
         await env.QUEUE.send({ context: ctx });
       });
 
@@ -219,30 +299,81 @@ export default {
       botInfo = bot.botInfo;
     }
 
-    const handleSendLongChat = async (ctx: Filter<MyContext, "message">, message: string) => {
+    const handleSendLongChat = async (ctx: Filter<MyContext, "message">, message: string, sent: number[] = []) => {
       await ctx.replyWithChatAction("typing");
       const interval = setInterval(async () => {
         await ctx.replyWithChatAction("typing");
       }, 4000);
       try {
-        await handleChat(ctx, message);
+        await handleChat(ctx, message, sent);
       } finally {
         clearInterval(interval);
       }
     };
 
-    // Sends each chunk as a reply to the original message, in order.
-    const replyInChunks = async (ctx: Filter<MyContext, "message">, chunks: string[]) => {
+    // Sends each chunk as a reply to the original message, in order, adding the new IDs to `sent`.
+    const replyInChunks = async (ctx: MyContext, chunks: string[], sent: number[]) => {
       for (const chunk of chunks) {
-        await ctx.reply(chunk, {
+        const reply = await retryRateLimit(() => ctx.reply(chunk, {
           reply_parameters: {
-            message_id: ctx.message.message_id,
+            message_id: ctx.msgId!,
           },
-        });
+        }));
+        sent.push(reply.message_id);
       }
     };
 
-    const handleChat = async (ctx: Filter<MyContext, "message">, transcribedText: string | undefined) => {
+    const translate = async (
+      chatId: number,
+      userMessage: ChatMessageParam & { content: string },
+      { languages, summary, history }: { languages: string; summary?: string; history: ChatMessageParam[] },
+    ): Promise<{ translations: Translation[]; turn: ChatMessageParam[] }> => {
+      const messages: ChatMessageParam[] = [
+        { role: "system", content: getSystemPrompt(languages, summary) },
+        ...history,
+        userMessage,
+      ];
+
+      // Retries cover both API errors and unparseable output.
+      const result = await retry(async () => {
+        const completion = await openai.chat.completions.create({
+          model,
+          messages,
+          reasoning_effort: "low",
+          response_format: translationResponseFormat,
+          prompt_cache_key: `dialoh-${chatId}`,
+        });
+        const content = completion.choices?.[0]?.message?.content;
+        if (!content) {
+          throw new Error("No content in completion");
+        }
+        const parsed = parseTranslationResult(content);
+        console.log("Translation usage", {
+          prompt: completion.usage?.prompt_tokens,
+          cached: completion.usage?.prompt_tokens_details?.cached_tokens,
+          completion: completion.usage?.completion_tokens,
+        });
+        return parsed;
+      }, { retries: 3 });
+
+      const translations = filterTranslations(userMessage.content, result);
+      if (translations.length !== result.translations.length) {
+        console.warn("Dropped echoed/duplicate translations", { result });
+      }
+      if (translations.length === 0) {
+        console.log("Nothing to translate", { languages, result });
+      }
+      return {
+        translations,
+        turn: [
+          userMessage,
+          { role: "assistant", content: JSON.stringify({ source_language: result.source_language, translations }) },
+        ],
+      };
+    };
+
+    // `sent` collects the bot's reply IDs; a voice message already has its transcription in there.
+    const handleChat = async (ctx: Filter<MyContext, "message">, transcribedText: string | undefined, sent: number[]) => {
       let message: string;
       if (transcribedText) {
         message = transcribedText;
@@ -270,60 +401,33 @@ export default {
 
       const doId = env.CHAT_DO.idFromName(ctx.chat.id.toString());
       const doInstance = env.CHAT_DO.get(doId);
-      const userMessage: ChatMessageParam = { role: "user", content: message, name: fullName || undefined };
-      const { languages, summary, history } = await doInstance.getTranslationContext();
-      const cacheKey = `dialoh-${ctx.chat.id}`;
-      const messages: ChatMessageParam[] = [
-        { role: "system", content: getSystemPrompt(languages, summary) },
-        ...history,
-        userMessage,
-      ];
-
-      // Retries cover both API errors and unparseable output.
-      const result = await retry(async () => {
-        const completion = await openai.chat.completions.create({
-          model,
-          messages,
-          reasoning_effort: "low",
-          response_format: translationResponseFormat,
-          prompt_cache_key: cacheKey,
-        });
-        const content = completion.choices?.[0]?.message?.content;
-        if (!content) {
-          throw new Error("No content in completion");
-        }
-        const parsed = parseTranslationResult(content);
-        console.log("Translation usage", {
-          prompt: completion.usage?.prompt_tokens,
-          cached: completion.usage?.prompt_tokens_details?.cached_tokens,
-          completion: completion.usage?.completion_tokens,
-        });
-        return parsed;
-      }, { retries: 3 });
-
-      const translations = filterTranslations(message, result);
-      if (translations.length !== result.translations.length) {
-        console.warn("Dropped echoed/duplicate translations", { result });
-      }
+      const userMessage = { role: "user" as const, content: message, name: fullName || undefined };
+      const record: TranslatedMessage = {
+        messageId: ctx.message.message_id,
+        chatId: ctx.chat.id,
+        authorId: ctx.message.from.id,
+        text: message,
+        name: userMessage.name,
+        replyIds: sent,
+        updateId: ctx.update.update_id,
+        startedAt: Date.now(),
+        pending: true,
+        voice: ctx.message.voice !== undefined,
+      };
+      // Saved before translating so an edit that arrives meanwhile knows to wait.
+      await doInstance.saveTranslated(record);
+      const { translations, turn } = await translate(ctx.chat.id, userMessage, await doInstance.getTranslationContext());
 
       // Store the cleaned result, so a bad output never becomes an example for the next request.
-      const historyLength = await doInstance.pushMessages([
-        userMessage,
-        {
-          role: "assistant",
-          content: JSON.stringify({ source_language: result.source_language, translations }),
-        },
-      ]);
+      const historyLength = await doInstance.pushMessages(turn);
 
-      if (translations.length === 0) {
-        console.log("Nothing to translate", { result });
-        return;
-      }
       try {
-        await replyInChunks(ctx, toTelegramMessages(translations));
+        await replyInChunks(ctx, toTelegramMessages(translations), sent);
       } catch (e) {
         console.error("Error sending message: ", e);
       }
+      await doInstance.saveTranslated({ ...record, replyIds: sent, pending: false });
+      if (sent.length > 0) await doInstance.watchForDeletion(record.messageId);
 
       if (historyLength >= COMPACT_AT) {
         try {
@@ -334,6 +438,45 @@ export default {
         }
       }
     }
+
+    // Updates the bot's replies in place after the original message was edited.
+    // Returns false if the original is still being translated and this should be tried again.
+    const handleEdit = async (ctx: Filter<MyContext, "edited_message">): Promise<boolean> => {
+      const text = ctx.editedMessage.text ?? ctx.editedMessage.caption;
+      const chat = chatStub(env, ctx.chat.id);
+      const messageId = ctx.editedMessage.message_id;
+      const updateId = ctx.update.update_id;
+      const record = await chat.getTranslated(messageId);
+      // Unknown: sent before edits were supported, or never accepted for translation.
+      if (!text || !record || record.voice) return true;
+      if (record.pending && Date.now() - record.startedAt < PENDING_TIMEOUT_MS) return false;
+      // Telegram also reports "edits" that don't touch the text, e.g. when a link preview loads.
+      if (updateId <= record.updateId || text === record.text) return true;
+
+      const context = await chat.getTranslationContext();
+      const at = findTurn(context.history, record.text, record.name);
+      const history = at === -1 ? context.history : context.history.slice(0, at);
+      const { translations, turn } = await translate(
+        ctx.chat.id, { role: "user", content: text, name: record.name }, { ...context, history });
+
+      // Translating takes seconds: stop if it was deleted or edited again in the meantime.
+      const latest = await chat.getTranslated(messageId);
+      if (!latest || latest.updateId >= updateId) return true;
+
+      const chunks = toTelegramMessages(translations);
+      const replyIds = record.replyIds.slice(0, chunks.length);
+      for (const [i, id] of replyIds.entries()) {
+        await ignoreGone(ctx.api.editMessageText(ctx.chat.id, id, chunks[i]));
+      }
+      for (const id of record.replyIds.slice(chunks.length)) {
+        await ignoreGone(ctx.api.deleteMessage(ctx.chat.id, id));
+      }
+      await replyInChunks(ctx, chunks.slice(replyIds.length), replyIds);
+      await chat.replaceTurn(record.text, record.name, turn);
+      await chat.saveTranslated({ ...record, text, replyIds, updateId, pending: false });
+      if (replyIds.length > 0 && record.replyIds.length === 0) await chat.watchForDeletion(messageId);
+      return true;
+    };
 
     const compactHistory = async (doInstance: DurableObjectStub<ChatDurableObject>) => {
       const { summary, history } = await doInstance.getTranslationContext();
@@ -417,11 +560,13 @@ export default {
       }
       console.log("Transcribed text: ", messageText);
       // Reply with transcription, prefixed with 🎙️
-      await replyInChunks(ctx, splitText(`🎙️: ${messageText}`));
-      await handleSendLongChat(ctx, messageText);
+      const sent: number[] = [];
+      await replyInChunks(ctx, splitText(`🎙️: ${messageText}`), sent);
+      await handleSendLongChat(ctx, messageText, sent);
     }
 
-    const messageFilter = matchFilter("message");
+    const messageFilter = matchFilter(["message", "edited_message"]);
+    const editFilter = matchFilter("edited_message");
 
     for (let message of batch.messages) {
       const contextJson = message.body.context;
@@ -433,10 +578,19 @@ export default {
       );
       if (messageFilter(context) && !(await isAllowed(env, context))) {
         console.log("User and group not allowed, ignoring", {
-          from: context.message.from,
+          from: context.from,
           chat: context.chat,
         });
         continue;
+      }
+      if (editFilter(context)) {
+        if (!(await handleEdit(context))) message.retry({ delaySeconds: 5 });
+        continue;
+      }
+      // One failure makes the queue redeliver the whole batch; skip what was already translated.
+      if (messageFilter(context)) {
+        const done = await chatStub(env, context.chat.id).getTranslated(context.msg.message_id);
+        if (done && !done.pending) continue;
       }
       if (textFilter(context)) {
         await handleText(context);
@@ -456,8 +610,39 @@ const HISTORY_KEY = "history_v2";
 const SUMMARY_KEY = "summary_v2";
 const LEGACY_HISTORY_KEY = "messages";
 const ALLOWED_KEY = "group_allowed";
+const MIGRATED_FROM_KEY = "migrated_from";
+type ChatStateValue = string | boolean | ChatMessageParam[];
+type ChatState = Record<string, ChatStateValue>;
+// Everything that follows a group to its new chat ID.
+const MIGRATED_KEYS = [
+  "conversation_languages", "from_language", "to_language", HISTORY_KEY, SUMMARY_KEY, ALLOWED_KEY,
+];
 const REGISTRY_NAME = "__allowed_groups_registry__";
 const REGISTRY_KEY = "allowed_groups";
+
+// One entry per translated message, linking it to the bot's replies.
+const TRANSLATED_PREFIX = "translated:";
+const MAX_TRANSLATED = 500;
+const PENDING_TIMEOUT_MS = 2 * 60 * 1000;
+
+// Deletion check: every tick, one timer per chat probes all recently translated messages.
+const WATCH_KEY = "watching";
+const WATCH_INTERVAL_MS = 10 * 1000;
+const WATCH_FOR_MS = 5 * 60 * 1000;
+const WATCH_MAX_PER_TICK = 20; // stays well under Telegram's ~30 requests per second
+
+interface TranslatedMessage {
+  messageId: number;
+  chatId: number;
+  authorId: number;
+  text: string;
+  name?: string;
+  replyIds: number[];
+  updateId: number; // latest Telegram update applied, so late or repeated edits are ignored
+  startedAt: number;
+  pending: boolean;
+  voice: boolean;
+}
 
 interface AllowedGroup {
   title?: string;
@@ -539,6 +724,120 @@ export class ChatDurableObject extends DurableObject<Env> {
     }
   }
 
+  private translatedKey(messageId: number): string {
+    return TRANSLATED_PREFIX + messageId.toString().padStart(16, "0"); // sorts oldest first
+  }
+
+  async getTranslated(messageId: number): Promise<TranslatedMessage | undefined> {
+    return await this.ctx.storage.get<TranslatedMessage>(this.translatedKey(messageId));
+  }
+
+  async saveTranslated(record: TranslatedMessage): Promise<void> {
+    await this.ctx.storage.put(this.translatedKey(record.messageId), record);
+    if (record.messageId % 50 !== 0) return; // prune now and then, not on every message
+    const keys = [...(await this.ctx.storage.list({ prefix: TRANSLATED_PREFIX })).keys()];
+    for (const key of keys.slice(0, -MAX_TRANSLATED)) await this.ctx.storage.delete(key);
+  }
+
+  // Finds a record by the original message's ID or by one of the bot's reply IDs.
+  async findTranslated(id: number): Promise<TranslatedMessage | undefined> {
+    const direct = await this.getTranslated(id);
+    if (direct) return direct;
+    const all = await this.ctx.storage.list<TranslatedMessage>({ prefix: TRANSLATED_PREFIX });
+    return [...all.values()].find((r) => r.replyIds.includes(id));
+  }
+
+  // Swaps a turn (message and its translation) in the history for `turn`; [] removes it.
+  // Does nothing if the turn has already been folded into the summary.
+  async replaceTurn(text: string, name: string | undefined, turn: ChatMessageParam[]): Promise<void> {
+    const history = await this.getHistory();
+    const at = findTurn(history, text, name);
+    if (at === -1) return;
+    history.splice(at, 2, ...turn);
+    await this.ctx.storage.put(HISTORY_KEY, history);
+  }
+
+  // Deletes the bot's replies to a message and forgets it. Returns false if Telegram refused.
+  async removeTranslation(messageId: number): Promise<boolean> {
+    const record = await this.getTranslated(messageId);
+    if (!record) return true;
+    const api = new Api(this.env.BOT_TOKEN, telegramClientOptions(this.env));
+    try {
+      for (const id of record.replyIds) await ignoreGone(api.deleteMessage(record.chatId, id));
+    } catch (e) {
+      console.error("Error deleting translation: ", e);
+      return false;
+    }
+    await this.replaceTurn(record.text, record.name, []);
+    await this.ctx.storage.delete(this.translatedKey(messageId));
+    return true;
+  }
+
+  async watchForDeletion(messageId: number): Promise<void> {
+    const watching = (await this.ctx.storage.get<Record<string, number>>(WATCH_KEY)) || {};
+    watching[messageId] = Date.now() + WATCH_FOR_MS;
+    await this.ctx.storage.put(WATCH_KEY, watching);
+    if ((await this.ctx.storage.getAlarm()) === null) {
+      await this.ctx.storage.setAlarm(Date.now() + WATCH_INTERVAL_MS);
+    }
+  }
+
+  // Telegram doesn't tell bots about deletions, so ask. Clearing the bot's (nonexistent) reaction
+  // changes nothing on a live message and fails on a deleted one. Only a clear "not found" counts.
+  async alarm(): Promise<void> {
+    const watching = (await this.ctx.storage.get<Record<string, number>>(WATCH_KEY)) || {};
+    const api = new Api(this.env.BOT_TOKEN, telegramClientOptions(this.env));
+    const finished: string[] = [];
+    let delay = WATCH_INTERVAL_MS;
+    // Newest first: those are the likeliest to be deleted.
+    const ids = Object.keys(watching).sort((a, b) => watching[b] - watching[a]);
+    await Promise.all(ids.map(async (id, i) => {
+      const expired = watching[id] <= Date.now();
+      // An expiring message always gets its final check.
+      if (i < WATCH_MAX_PER_TICK || expired) {
+        const record = await this.getTranslated(Number(id));
+        if (!record) {
+          finished.push(id);
+          return;
+        }
+        try {
+          await api.setMessageReaction(record.chatId, record.messageId, []);
+        } catch (e) {
+          if (isGone(e)) {
+            console.log("Original deleted, removing translation", { messageId: id });
+            if (await this.removeTranslation(record.messageId)) finished.push(id);
+          } else if (e instanceof GrammyError && e.parameters.retry_after) {
+            delay = Math.max(delay, e.parameters.retry_after * 1000);
+          } else {
+            console.warn("Deletion check failed", { messageId: id, error: String(e) });
+          }
+        }
+      }
+      if (expired) finished.push(id);
+    }));
+    if (finished.length === 0) {
+      if (ids.length > 0) await this.ctx.storage.setAlarm(Date.now() + delay);
+      return;
+    }
+    // Re-read: messages may have been added while the checks were running.
+    const current = (await this.ctx.storage.get<Record<string, number>>(WATCH_KEY)) || {};
+    for (const id of finished) delete current[id];
+    await this.ctx.storage.put(WATCH_KEY, current);
+    if (Object.keys(current).length > 0) await this.ctx.storage.setAlarm(Date.now() + delay);
+  }
+
+  async exportState(): Promise<ChatState> {
+    return Object.fromEntries(await this.ctx.storage.get<ChatStateValue>(MIGRATED_KEYS));
+  }
+
+  // Runs once per old chat, and never overwrites something already set in this chat.
+  async importState(oldId: number, state: ChatState): Promise<void> {
+    if ((await this.ctx.storage.get<number>(MIGRATED_FROM_KEY)) === oldId) return;
+    const existing = await this.ctx.storage.get(MIGRATED_KEYS);
+    const missing = Object.entries(state).filter(([key]) => !existing.has(key));
+    await this.ctx.storage.put({ ...Object.fromEntries(missing), [MIGRATED_FROM_KEY]: oldId });
+  }
+
   // Registry instance only (see registryStub).
   async getAllowedGroups(): Promise<Record<string, AllowedGroup>> {
     return (await this.ctx.storage.get<Record<string, AllowedGroup>>(REGISTRY_KEY)) || {};
@@ -547,6 +846,16 @@ export class ChatDurableObject extends DurableObject<Env> {
   async recordAllowedGroup(chatId: string, group: AllowedGroup): Promise<void> {
     const groups = await this.getAllowedGroups();
     groups[chatId] = group;
+    await this.ctx.storage.put(REGISTRY_KEY, groups);
+  }
+
+  async moveAllowedGroup(oldId: string, newId: string, allowed: boolean, title?: string): Promise<void> {
+    const groups = await this.getAllowedGroups();
+    const old = groups[oldId];
+    delete groups[oldId];
+    if (allowed && !groups[newId]) {
+      groups[newId] = old ?? { title, allowedBy: 0, allowedAt: new Date().toISOString() };
+    }
     await this.ctx.storage.put(REGISTRY_KEY, groups);
   }
 

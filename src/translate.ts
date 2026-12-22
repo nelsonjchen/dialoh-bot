@@ -118,6 +118,16 @@ export function filterTranslations(
   });
 }
 
+// Index of the user turn for `text` in the history (its translation is the next entry), or -1.
+// Searches from the end, so a repeated message matches its latest occurrence.
+export function findTurn(history: { role: string; content?: unknown; name?: string }[], text: string, name?: string): number {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const m = history[i];
+    if (m.role === "user" && m.content === text && m.name === name) return i;
+  }
+  return -1;
+}
+
 const SEPARATOR = "\n\n---\n\n";
 
 export function formatTranslations(translations: Translation[]): string {
