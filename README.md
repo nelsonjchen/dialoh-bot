@@ -40,13 +40,15 @@ Voice messages are transcribed with OpenAI `gpt-transcribe` (same API key), post
 
 ## Local testing
 
+Use pnpm 9.0.6 as pinned in `package.json`. Run `pnpm install --frozen-lockfile` from the project root.
+
 No Telegram needed:
 
-* `pnpm test` - unit tests for the echo filter and formatting.
+* `pnpm run test --run` - run the unit tests once. Use `pnpm test` for watch mode.
 * `node --experimental-strip-types --env-file=.dev.vars scripts/eval.mjs` - runs sample messages (incl. Japanese/Italian/English) through the real prompt against OpenAI and checks no source-language echo.
 * End to end, with a fake Telegram API that prints the bot's replies instead of sending them:
   1. `node scripts/fake-telegram.mjs`
-  2. `npx wrangler dev --var TELEGRAM_API_ROOT:http://localhost:8788`
+  2. `pnpm exec wrangler dev --var TELEGRAM_API_ROOT:http://localhost:8788`
   3. `node scripts/send-update.mjs "/setLanguages Japanese, Italian, English"` then `node scripts/send-update.mjs "こんにちは"`
   4. Voice: `node scripts/send-update.mjs --voice ./clip.ogg` (e.g. `say -v Kyoko -o clip.aiff "こんにちは" && ffmpeg -i clip.aiff -c:a libopus clip.ogg`)
 
